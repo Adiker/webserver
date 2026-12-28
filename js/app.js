@@ -3,8 +3,13 @@ const LANG_KEY = 'adiker.lang';
 const STATUS_HISTORY_KEY = 'adiker.statusHistory.v1';
 const THEME_ORDER = ['dark', 'light', 'oled'];
 const HISTORY_LIMIT = 24;
+const HISTORY_MAX_AGE = 48 * 60 * 60 * 1000;
+const REQUEST_TIMEOUT = 2500;
 const MIN_STABLE_SAMPLES = 6;
 
+let currentTheme = 'dark';
+let currentLang = 'en';
+let polling = false;
 let __animTheme = false;
 let lastCheckAt = null;
 let _saveTimer = null;
@@ -12,15 +17,6 @@ let _saveTimer = null;
 const DETECTED_OS = detectClientOS();
 const DETECTED_BROWSER = detectClientBrowser();
 const DETECTED_DEVICE = detectClientDevice();
-
-const SERVICE_STATE = {
-    jf: { status: 'checking', online: false, latency: null, failCount: 0, nextDelay: 5000, warmedUp: false, latencySamples: [], history: [] },
-    fb: { status: 'checking', online: false, latency: null, failCount: 0, nextDelay: 5000, warmedUp: false, latencySamples: [], history: [] },
-    ab: { status: 'checking', online: false, latency: null, failCount: 0, nextDelay: 5000, warmedUp: false, latencySamples: [], history: [] },
-    st: { status: 'checking', online: false, latency: null, failCount: 0, nextDelay: 5000, warmedUp: false, latencySamples: [], history: [] },
-    mu: { status: 'checking', online: false, latency: null, failCount: 0, nextDelay: 5000, warmedUp: false, latencySamples: [], history: [] },
-    am: { status: 'checking', online: false, latency: null, failCount: 0, nextDelay: 5000, warmedUp: false, latencySamples: [], history: [] }
-};
 
 const SERVICES = [
     { key: 'jf', url: 'https://jellyfin.adiker.eu/health' },
@@ -30,6 +26,17 @@ const SERVICES = [
     { key: 'mu', url: 'https://muse.adiker.eu/health' },
     { key: 'am', url: 'https://automorph.adiker.eu/health' }
 ];
+
+const SERVICE_STATE = Object.fromEntries(SERVICES.map(({ key }) => [key, {
+    status: 'unknown',
+    latency: null,
+    latencySamples: [],
+    warmedUp: false,
+    failCount: 0,
+    history: [],
+    timer: null,
+    cancel: null
+}]));
 
 const STR = {
     en: {
@@ -72,6 +79,7 @@ const STR = {
             overall: 'online',
             checking: 'Checking…',
             unreachable: 'unreachable',
+            unknown: 'No current data',
             lastCheck: 'Last update',
             notYet: '--',
             historyTitle: 'Recent measurements (last 24)',
@@ -182,6 +190,7 @@ const STR = {
             overall: 'online',
             checking: 'Sprawdzanie…',
             unreachable: 'bez odpowiedzi',
+            unknown: 'Brak bieżących danych',
             lastCheck: 'Ostatnia aktualizacja',
             notYet: '--',
             historyTitle: 'Ostatnie pomiary (24)',
@@ -335,8 +344,20 @@ function detectClientDevice() {
     return 'other';
 }
 
-function getLang() {
-    return localStorage.getItem(LANG_KEY) || 'en';
+function readStorage(key) {
+    try {
+        return localStorage.getItem(key);
+    } catch {
+        return null;
+    }
+}
+
+function writeStorage(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    } catch {
+        // Preferences and history remain available in memory for this page.
+    }
 }
 
 function setText(id, value) {
@@ -355,52 +376,49 @@ function setTabLabel(id, fullLabel, compactLabel) {
     tab.setAttribute('aria-label', fullLabel);
 }
 
-function getServiceLabel(key, lang = getLang()) {
+function getServiceLabel(key, lang = currentLang) {
     const L = STR[lang] || STR.en;
     if (L[key] && L[key].short) return L[key].short;
     const service = SERVICES.find((s) => s.key === key);
     return service ? new URL(service.url).hostname : key;
 }
 
-function loadStatusHistory() {
-    try {
-        const raw = localStorage.getItem(STATUS_HISTORY_KEY);
-        const parsed = raw ? JSON.parse(raw) : {};
+function recentHistory(entries) {
+    const now = Date.now();
+    return entries.filter((entry) => entry && typeof entry.online === 'boolean'
+        && Number.isFinite(entry.at) && entry.at >= now - HISTORY_MAX_AGE && entry.at <= now)
+        .slice(-HISTORY_LIMIT);
+}
 
-        SERVICES.forEach((service) => {
-            const entries = Array.isArray(parsed[service.key]) ? parsed[service.key] : [];
-            const cutoff = Date.now() - 48 * 60 * 60 * 1000;
-            SERVICE_STATE[service.key].history = entries
-                .filter((entry) => entry && Number.isFinite(entry.at) && typeof entry.online === 'boolean' && entry.at >= cutoff)
-                .map((entry) => ({
-                    at: entry.at,
-                    online: entry.online,
-                    latency: Number.isFinite(entry.latency) ? entry.latency : null
-                }))
-                .slice(-HISTORY_LIMIT);
-        });
-    } catch (_e) {
-        SERVICES.forEach((service) => {
-            SERVICE_STATE[service.key].history = [];
-        });
+function loadStatusHistory() {
+    let parsed;
+    try {
+        parsed = JSON.parse(readStorage(STATUS_HISTORY_KEY));
+    } catch {
+        return;
     }
+
+    SERVICES.forEach(({ key }) => {
+        if (!Array.isArray(parsed?.[key])) return;
+        SERVICE_STATE[key].history = recentHistory(parsed[key]).map(({ at, online, latency }) => ({
+            at,
+            online,
+            latency: online && Number.isFinite(latency) && latency >= 0 && latency <= REQUEST_TIMEOUT
+                ? latency : null
+        }));
+    });
 }
 
 function saveStatusHistory() {
     const history = {};
-    SERVICES.forEach((service) => {
-        history[service.key] = SERVICE_STATE[service.key].history.slice(-HISTORY_LIMIT);
+    SERVICES.forEach(({ key }) => {
+        history[key] = recentHistory(SERVICE_STATE[key].history);
     });
-
-    try {
-        localStorage.setItem(STATUS_HISTORY_KEY, JSON.stringify(history));
-    } catch (_e) {
-        // History is useful, but the dashboard should keep working without storage.
-    }
+    writeStorage(STATUS_HISTORY_KEY, JSON.stringify(history));
 }
 
 function scheduleSaveHistory() {
-    if (_saveTimer) return;
+    if (_saveTimer !== null) return;
     _saveTimer = setTimeout(() => {
         _saveTimer = null;
         saveStatusHistory();
@@ -408,10 +426,9 @@ function scheduleSaveHistory() {
 }
 
 function flushSaveHistory() {
-    if (_saveTimer) {
-        clearTimeout(_saveTimer);
-        _saveTimer = null;
-    }
+    if (_saveTimer === null) return;
+    clearTimeout(_saveTimer);
+    _saveTimer = null;
     saveStatusHistory();
 }
 
@@ -425,10 +442,7 @@ function addStatusHistoryEntry(key, ok, latency) {
         latency: Number.isFinite(latency) ? latency : null
     });
 
-    if (state.history.length > HISTORY_LIMIT) {
-        state.history = state.history.slice(-HISTORY_LIMIT);
-    }
-
+    if (state.history.length > HISTORY_LIMIT) state.history.shift();
     scheduleSaveHistory();
 }
 
@@ -463,6 +477,7 @@ function renderHistoryTimeline(key, lang, L) {
     const state = SERVICE_STATE[key];
     if (!state) return;
 
+    state.history = recentHistory(state.history);
     const history = state.history;
     const label = getServiceLabel(key, lang);
     const summaryType = getHistorySummaryType(history);
@@ -518,7 +533,7 @@ function renderHistoryTimeline(key, lang, L) {
     line.setAttribute('aria-label', ariaText);
 }
 
-function renderPcStatus(lang = getLang()) {
+function renderPcStatus(lang = currentLang) {
     const L = STR[lang] || STR.en;
     const pcStatus = document.getElementById('pc-status');
     if (!pcStatus) return;
@@ -553,12 +568,13 @@ function renderDashboardService(key, lang, L) {
     row.setAttribute('aria-label', `${getServiceLabel(key, lang)}: ${statusLabel}. ${L.statusSource}`);
 }
 
-function renderDashboard(lang = getLang()) {
+function renderDashboard(lang = currentLang) {
     const L = STR[lang] || STR.en;
     const total = SERVICES.length;
     const states = Object.values(SERVICE_STATE);
     const onlineCount = states.filter((s) => s.status === 'online').length;
-    const checkingCount = states.filter((s) => s.status === 'checking' || s.status === 'unknown').length;
+    const checkingCount = states.filter((s) => s.status === 'checking').length;
+    const unknownCount = states.filter((s) => s.status === 'unknown').length;
     const unreachableCount = states.filter((s) => s.status === 'unreachable').length;
 
     setText('dash-title', L.dashboard.title);
@@ -566,12 +582,12 @@ function renderDashboard(lang = getLang()) {
 
     const overall = document.getElementById('dash-overall');
     if (overall) {
-        const detail = checkingCount
-            ? `${L.dashboard.checking} ${checkingCount}`
-            : (unreachableCount ? `${unreachableCount} ${L.dashboard.unreachable}` : '');
-        overall.textContent = detail
-            ? `${detail} · ${onlineCount}/${total} ${L.dashboard.overall}`
-            : `${onlineCount}/${total} ${L.dashboard.overall}`;
+        const details = [];
+        if (checkingCount) details.push(`${L.dashboard.checking} ${checkingCount}`);
+        else if (unreachableCount) details.push(`${unreachableCount} ${L.dashboard.unreachable}`);
+        else if (unknownCount) details.push(`${L.status.unknown}: ${unknownCount}`);
+        details.push(`${onlineCount}/${total} ${L.dashboard.overall}`);
+        overall.textContent = unknownCount === total ? L.dashboard.unknown : details.join(' · ');
         overall.classList.toggle('is-checking', checkingCount > 0);
         overall.classList.toggle('is-unreachable', checkingCount === 0 && unreachableCount > 0);
     }
@@ -590,7 +606,8 @@ function renderDashboard(lang = getLang()) {
 }
 
 function applyLang(lang) {
-    const L = STR[lang] || STR.en;
+    currentLang = lang;
+    const L = STR[lang];
 
     document.documentElement.lang = lang;
     document.title = `adiker.eu — ${L.documentTitle}`;
@@ -672,7 +689,6 @@ function applyLang(lang) {
     SERVICES.forEach((service) => setText(`${service.key}-source`, L.ui.source));
     renderDashboard(lang);
     SERVICES.forEach((service) => renderServiceCard(service.key, lang));
-    localStorage.setItem(LANG_KEY, lang);
 }
 
 function setTheme(mode) {
@@ -686,14 +702,14 @@ function setTheme(mode) {
     const themeColorMeta = document.querySelector('meta[name="theme-color"]');
     if (themeColorMeta) themeColorMeta.setAttribute('content', themeColor);
 
-    localStorage.setItem(THEME_KEY, normalizedMode);
+    currentTheme = normalizedMode;
 }
 
 const themeBtn = document.getElementById('theme-toggle');
 function updateThemeUI(lang) {
     if (!themeBtn) return;
     const L = STR[lang] || STR.en;
-    const mode = localStorage.getItem(THEME_KEY) || 'dark';
+    const mode = currentTheme;
     const icon = mode === 'light' ? '☀️' : (mode === 'oled' ? '🖤' : '🌙');
     const modeLabel = mode === 'light' ? L.ui.light : (mode === 'oled' ? L.ui.oled : L.ui.dark);
     themeBtn.setAttribute('aria-pressed', String(mode !== 'dark'));
@@ -710,7 +726,7 @@ function updateThemeUI(lang) {
     }
 }
 
-function renderServiceCard(prefix, lang = getLang()) {
+function renderServiceCard(prefix, lang = currentLang) {
     const L = STR[lang] || STR.en;
     const state = SERVICE_STATE[prefix];
     if (!state) return;
@@ -738,13 +754,14 @@ function setServiceStatus(prefix, status, latency = null) {
         ? status
         : 'unknown';
     state.status = validStatus;
-    state.online = validStatus === 'online';
     state.latency = validStatus === 'online' && Number.isFinite(latency) ? latency : null;
     renderServiceCard(prefix);
 
     if (validStatus === 'online' || validStatus === 'unreachable') {
         lastCheckAt = Date.now();
-        addStatusHistoryEntry(prefix, validStatus === 'online', state.latency);
+        if (validStatus === 'unreachable' || state.latency !== null) {
+            addStatusHistoryEntry(prefix, validStatus === 'online', state.latency);
+        }
     }
 
     renderDashboard();
@@ -757,50 +774,138 @@ function getSmoothedLatency(state, latency) {
     return Math.round(avg);
 }
 
+function resetLatency(state) {
+    state.latency = null;
+    state.latencySamples = [];
+    state.warmedUp = false;
+}
+
+function recordProbe(key, status, latency) {
+    const state = SERVICE_STATE[key];
+    if (status !== 'online') {
+        resetLatency(state);
+        setServiceStatus(key, status);
+        state.failCount = Math.min(4, state.failCount + 1);
+        return Math.min(60000, 5000 * (2 ** state.failCount));
+    }
+
+    state.failCount = 0;
+    if (!state.warmedUp) {
+        // A fresh connection confirms availability but includes DNS/TLS setup.
+        state.warmedUp = true;
+        setServiceStatus(key, 'online');
+        return 800;
+    }
+
+    setServiceStatus(key, 'online', getSmoothedLatency(state, latency));
+    return 15000;
+}
+
 async function refreshService(service) {
     const state = SERVICE_STATE[service.key];
-    if (state.status === 'unknown') setServiceStatus(service.key, 'checking');
-    const ctrl = new AbortController();
-    const timeout = setTimeout(() => ctrl.abort(), 2500);
-    const started = performance.now();
+    if (!polling || state.cancel || state.timer !== null) return;
 
+    const controller = new AbortController();
+    let cancelled = false;
+    state.cancel = () => {
+        cancelled = true;
+        controller.abort();
+    };
+    // The same timer slot holds either this deadline or the next poll.
+    state.timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    const startedAt = Date.now();
+    const started = performance.now();
+    let status = 'unknown';
     try {
-        const res = await fetch(service.url, {
-            signal: ctrl.signal,
+        const response = await fetch(service.url, {
+            signal: controller.signal,
             credentials: 'omit',
             cache: 'no-store'
         });
-        clearTimeout(timeout);
-
-        const latency = Math.round(performance.now() - started);
-        const ok = !!(res && res.ok);
-
-        if (ok && !state.warmedUp) {
-            // Pierwszy pomiar zwykle zawiera koszt DNS/TLS i potrafi być zawyżony.
-            // Traktujemy go jako warm-up i pokazujemy stabilniejszy wynik z kolejnego sprawdzenia.
-            state.warmedUp = true;
-            setServiceStatus(service.key, 'online', null);
-            state.failCount = 0;
-            state.nextDelay = 800;
-        } else if (ok) {
-            const smoothedLatency = getSmoothedLatency(state, latency);
-            setServiceStatus(service.key, 'online', smoothedLatency);
-            state.failCount = 0;
-            state.nextDelay = 15000;
-        } else {
-            setServiceStatus(service.key, 'unreachable');
-            state.failCount += 1;
-            state.nextDelay = Math.min(60000, 5000 * (2 ** state.failCount));
-        }
-    } catch (_e) {
-        clearTimeout(timeout);
-        setServiceStatus(service.key, 'unreachable');
-        state.latencySamples = [];
-        state.failCount += 1;
-        state.nextDelay = Math.min(60000, 5000 * (2 ** state.failCount));
+        if (response.status !== 0) status = response.ok ? 'online' : 'unreachable';
+    } catch {
+        // A network error or timeout gives no evidence about the service.
+    } finally {
+        clearTimeout(state.timer);
+        state.timer = null;
+        state.cancel = null;
     }
 
-    setTimeout(() => refreshService(service), state.nextDelay);
+    // Keep the slot until fetch settles, even if a resume raced with abort().
+    if (cancelled) {
+        if (polling) refreshService(service);
+        return;
+    }
+
+    const elapsed = performance.now() - started;
+    const wallTime = Date.now() - startedAt;
+    if (wallTime > 2 * REQUEST_TIMEOUT) {
+        // The tab or machine slept through the deadline without a visibility event.
+        resetLatency(state);
+        setServiceStatus(service.key, 'checking');
+        refreshService(service);
+        return;
+    }
+    if (controller.signal.aborted || elapsed >= REQUEST_TIMEOUT || wallTime >= REQUEST_TIMEOUT) {
+        status = 'unknown';
+    }
+
+    const delay = recordProbe(service.key, status, Math.round(elapsed));
+    const due = Date.now() + delay;
+    state.timer = setTimeout(() => {
+        state.timer = null;
+        if (Date.now() - due > REQUEST_TIMEOUT) {
+            resetLatency(state);
+            setServiceStatus(service.key, 'checking');
+        }
+        refreshService(service);
+    }, delay);
+}
+
+function initPolling() {
+    let pageHidden = false;
+    let online = navigator.onLine !== false;
+
+    function syncPolling() {
+        const active = !pageHidden && document.visibilityState !== 'hidden' && online;
+        if (active === polling) return;
+        polling = active;
+
+        SERVICES.forEach((service) => {
+            const state = SERVICE_STATE[service.key];
+            if (!active) {
+                clearTimeout(state.timer);
+                state.timer = null;
+                state.cancel?.();
+                resetLatency(state);
+            }
+            state.status = active ? 'checking' : 'unknown';
+            renderServiceCard(service.key);
+            if (active) refreshService(service);
+        });
+        if (!active) flushSaveHistory();
+        renderDashboard();
+    }
+
+    document.addEventListener('visibilitychange', syncPolling);
+    window.addEventListener('pagehide', () => {
+        pageHidden = true;
+        syncPolling();
+    });
+    window.addEventListener('pageshow', () => {
+        if (pageHidden) online = navigator.onLine !== false;
+        pageHidden = false;
+        syncPolling();
+    });
+    window.addEventListener('offline', () => {
+        online = false;
+        syncPolling();
+    });
+    window.addEventListener('online', () => {
+        online = true;
+        syncPolling();
+    });
+    syncPolling();
 }
 
 function initTabs() {
@@ -851,35 +956,29 @@ function init() {
     setText('year', new Date().getFullYear());
     loadStatusHistory();
 
-    const currentTheme = localStorage.getItem(THEME_KEY) || 'dark';
-    setTheme(currentTheme);
+    setTheme(readStorage(THEME_KEY));
 
     if (themeBtn) {
         themeBtn.addEventListener('click', () => {
             __animTheme = true;
-            const currentMode = localStorage.getItem(THEME_KEY) || 'dark';
-            const currentIndex = THEME_ORDER.indexOf(currentMode);
+            const currentIndex = THEME_ORDER.indexOf(currentTheme);
             const newMode = THEME_ORDER[(currentIndex + 1) % THEME_ORDER.length];
             setTheme(newMode);
-            updateThemeUI(getLang());
+            updateThemeUI(currentLang);
+            writeStorage(THEME_KEY, currentTheme);
         });
     }
 
-    const savedLang = getLang();
-    applyLang(savedLang);
-
-    const enBtn = document.getElementById('lang-en');
-    const plBtn = document.getElementById('lang-pl');
-    if (enBtn) enBtn.addEventListener('click', () => applyLang('en'));
-    if (plBtn) plBtn.addEventListener('click', () => applyLang('pl'));
-
-    window.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'hidden') flushSaveHistory();
+    applyLang(readStorage(LANG_KEY) === 'pl' ? 'pl' : 'en');
+    ['en', 'pl'].forEach((lang) => {
+        document.getElementById(`lang-${lang}`)?.addEventListener('click', () => {
+            applyLang(lang);
+            writeStorage(LANG_KEY, lang);
+        });
     });
-    window.addEventListener('beforeunload', flushSaveHistory);
 
     initTabs();
-    SERVICES.forEach((service) => refreshService(service));
+    initPolling();
 }
 
 init();
