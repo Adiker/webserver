@@ -78,6 +78,8 @@ server.
 ├── index_old.html     # Legacy page backup
 ├── js/
 │   └── app.js         # UI logic, i18n, status polling
+├── tests/
+│   └── status-polling.test.js
 └── ops/
     ├── automorph-status/ # Caddy health-check snippet
     └── muse-status/   # Host probe, systemd/Caddy templates, and tests
@@ -91,7 +93,13 @@ No build step is required.
 python3 -m http.server 8080
 ```
 
-Then open `http://localhost:8080`.
+Then open `http://localhost:8080`. The page contacts the configured services.
+For an offline regression check, use Node's built-in test runner with simulated
+timers, fetch responses and storage. This is also part of Pages validation.
+
+```bash
+node --test tests/status-polling.test.js
+```
 
 ### Configuration
 
@@ -150,7 +158,25 @@ Run the probe tests with:
 python3 -m unittest discover -s ops/muse-status -p 'test_*.py'
 ```
 
-User preferences are stored in `localStorage`:
+#### Status checks and local history
+
+The page checks each service independently, with at most one pending request
+per service. Hiding the tab, leaving the page or going offline stops polling.
+When the page is visible and connected again, including after a back/forward
+cache restore, checks resume immediately. Cancelled checks leave no history.
+
+- HTTP errors such as 503 show **Unreachable** and count as failures in history.
+  A network error, a 2.5-second timeout or an offline browser shows **Unknown**.
+  Only HTTP results update the last check time.
+- Retries wait 10, 20, 40, then 60 seconds. After startup, resume or a failure,
+  the first success confirms **Online** without recording a latency or history
+  entry. The next check follows 800 ms later, then every 15 seconds. Latency
+  averages up to three recent samples and resets after interruptions.
+- Each service keeps up to 24 measurements from the last 48 hours. Invalid
+  preferences default to English and Dark. If storage is blocked, preferences
+  and history stay in memory while this page is open.
+
+The page uses these `localStorage` keys.
 
 - `adiker.theme`
 - `adiker.lang`
@@ -271,6 +297,8 @@ albo dowolnym serwerze statycznym.
 ├── index_old.html     # Kopia starszej wersji strony
 ├── js/
 │   └── app.js         # Logika UI, i18n, odpytywanie statusów
+├── tests/
+│   └── status-polling.test.js
 └── ops/
     ├── automorph-status/ # Fragment Caddy dla statusu
     └── muse-status/   # Sonda hosta, szablony systemd/Caddy i testy
@@ -284,7 +312,14 @@ Nie wymaga builda.
 python3 -m http.server 8080
 ```
 
-Następnie otwórz `http://localhost:8080`.
+Następnie otwórz `http://localhost:8080`. Strona łączy się ze skonfigurowanymi
+usługami. Test regresji działa bez sieci, korzysta z mechanizmu testów wbudowanego
+w Node i symuluje zegar, odpowiedzi `fetch` oraz pamięć przeglądarki. Uruchamia
+go też walidacja Pages.
+
+```bash
+node --test tests/status-polling.test.js
+```
 
 ### Konfiguracja
 
@@ -342,7 +377,28 @@ Testy sondy uruchomisz poleceniem:
 python3 -m unittest discover -s ops/muse-status -p 'test_*.py'
 ```
 
-Preferencje użytkownika zapisywane są w `localStorage`:
+#### Sprawdzanie statusu i lokalna historia
+
+Strona sprawdza każdą usługę osobno. Na usługę przypada najwyżej jedno trwające
+żądanie. Ukrycie karty, opuszczenie strony lub utrata sieci wstrzymuje pomiary.
+Gdy strona znów jest widoczna i ma połączenie, od razu wznawia sprawdzanie.
+Dotyczy to też powrotu z pamięci podręcznej przeglądarki (bfcache). Anulowane
+żądania nie zostawiają wpisów w historii.
+
+- Błędy HTTP, np. 503, dają status **Brak odpowiedzi** i trafiają do historii
+  jako awarie. Błąd sieci, przekroczenie limitu 2,5 s lub tryb offline oznaczają
+  status **Nieznany**. Tylko odpowiedź HTTP zmienia czas ostatniej aktualizacji.
+- Kolejne próby następują po 10, 20, 40, a następnie 60 sekundach. Po starcie,
+  wznowieniu lub błędzie pierwszy sukces potwierdza status **Online** bez
+  zapisywania opóźnienia i wpisu w historii. Następny pomiar następuje po 800 ms,
+  a kolejne co 15 sekund. Opóźnienie to średnia z maksymalnie trzech ostatnich
+  próbek. Po przerwie strona zbiera je od nowa.
+- Historia każdej usługi obejmuje do 24 pomiarów z ostatnich 48 godzin. W razie
+  błędnych ustawień strona używa domyślnie języka angielskiego i ciemnego motywu.
+  Przy zablokowanym zapisie preferencje i historia pozostają w pamięci do zamknięcia
+  lub przeładowania strony.
+
+Strona używa poniższych kluczy `localStorage`.
 
 - `adiker.theme`
 - `adiker.lang`
