@@ -24,7 +24,7 @@ from datetime import datetime
 from urllib.parse import urlsplit
 
 
-READY_MARKER = re.compile(rb"(?<!\S)Ready!(?=\s|$)")
+READY_MARKER = re.compile(r"^(?:[✔✓√]\s+)?Ready!(?:\s|$)")
 ESTABLISHED = "01"
 GATEWAY_PORT = 443
 DEFAULT_SOCKET = "/run/muse-status/status.sock"
@@ -46,6 +46,17 @@ def _as_bytes(value: bytes | str | None) -> bytes:
     if value is None:
         return b""
     return value if isinstance(value, bytes) else value.encode()
+
+
+def _has_ready_marker(logs: bytes) -> bool:
+    # Muse prints a success symbol and may append an invite. Ignore mentions
+    # in other messages, including "Not Ready!" and command output.
+    for line in logs.splitlines():
+        if b"Ready!" in line:
+            plain = re.sub(rb"\x1b\[[0-9;]*m", b"", line).strip()
+            if READY_MARKER.match(plain.decode(errors="replace")):
+                return True
+    return False
 
 
 def _run_command(argv: list[str], timeout: float = COMMAND_TIMEOUT) -> subprocess.CompletedProcess[bytes]:
@@ -211,7 +222,7 @@ class MuseProbe:
             tail = 2000 if instance != self._instance else 500
             logs = self._docker.logs_since(container_id, started_at, tail)
             self._instance = instance
-            self._ready = READY_MARKER.search(logs) is not None
+            self._ready = _has_ready_marker(logs)
         if not self._ready:
             return False
         gateway_ips = set(self._resolver(self._config.gateway))
@@ -282,6 +293,7 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
 
 class UnixHTTPServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
+    request_queue_size = MAX_CLIENTS
 
     def __init__(self, socket_path: str, status_store: StatusStore):
         self.status_store = status_store

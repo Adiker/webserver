@@ -84,6 +84,24 @@ class MuseStatusTests(unittest.TestCase):
         )
         self.assertFalse(result)
 
+    def test_gateway_must_be_established_on_port_443_and_readable(self):
+        for table in (tcp_table(remote_port=80), tcp_table(state="02")):
+            with self.subTest(table=table):
+                self.assertFalse(muse_status.has_gateway_connection(123, {GATEWAY_IP}, lambda _: table))
+
+        def denied(_path):
+            raise PermissionError
+
+        with self.assertRaises(muse_status.ProbeError):
+            muse_status.has_gateway_connection(123, {GATEWAY_IP}, denied)
+
+    def test_missing_or_ambiguous_container_is_rejected(self):
+        for output in (b"", b"first\nsecond\n"):
+            with self.subTest(output=output):
+                docker = muse_status.DockerClient(lambda *_: subprocess.CompletedProcess([], 0, output, b""))
+                with self.assertRaises(muse_status.ProbeError):
+                    docker.running_container("project", "service")
+
     def test_probe_requires_running_ready_container_and_gateway(self):
         docker = FakeDocker()
         probe = muse_status.MuseProbe(
@@ -131,13 +149,19 @@ class MuseStatusTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, b"stdout", b" Ready!")
 
         logs = muse_status.DockerClient(runner=runner).logs_since("id", STARTED_AT)
-        self.assertTrue(muse_status.READY_MARKER.search(logs))
+        self.assertTrue(muse_status._has_ready_marker(logs))
 
     def test_marker_cannot_span_streams_or_match_part_of_a_word(self):
         for out, err in ((b"Rea", b"dy!"), (b"NotReady!", b""), (b"", b"Ready!later")):
             with self.subTest(out=out, err=err):
                 docker = muse_status.DockerClient(lambda *_: subprocess.CompletedProcess([], 0, out, err))
-                self.assertIsNone(muse_status.READY_MARKER.search(docker.logs_since("id", STARTED_AT)))
+                self.assertFalse(muse_status._has_ready_marker(docker.logs_since("id", STARTED_AT)))
+
+    def test_only_a_ready_line_counts(self):
+        self.assertFalse(muse_status._has_ready_marker(b"Not Ready!\nerror mentioning Ready!\n"))
+        for symbol in ("✔", "✓", "√"):
+            line = f"starting\r\x1b[32m{symbol}\x1b[39m Ready! Invite the bot with an example\r\n"
+            self.assertTrue(muse_status._has_ready_marker(line.encode()))
 
     @patch.object(muse_status, "has_gateway_connection", return_value=True)
     def test_retained_marker_rotation_and_cold_start(self, connection):
@@ -308,7 +332,10 @@ class UnixHealthTests(unittest.TestCase):
         self.start_server()
         probe = muse_status.MuseProbe(FakeDocker(), muse_status.ProbeConfig(), resolve)
         worker = threading.Thread(target=muse_status._run_probe_loop, args=(probe, self.store, 5, stop), daemon=True)
-        with patch.object(muse_status, "time") as clock, patch.object(muse_status, "has_gateway_connection", return_value=True):
+        with (
+            patch.object(muse_status, "time") as clock,
+            patch.object(muse_status, "has_gateway_connection", return_value=True),
+        ):
             clock.monotonic.return_value = 100
             self.store.update(True)
             worker.start()
@@ -350,8 +377,10 @@ class UnixHealthTests(unittest.TestCase):
         )
         docker.chmod(0o700)
         env = dict(os.environ, PATH=str(self.path.parent), MUSE_STATUS_SOCKET=str(self.path))
-        with subprocess.Popen([sys.executable, "-B", muse_status.__file__], env=env,
-                              cwd=self.path.parent, start_new_session=True) as process:
+        with subprocess.Popen(
+            [sys.executable, "-B", muse_status.__file__], env=env, cwd=self.path.parent,
+            start_new_session=True, stderr=subprocess.PIPE,
+        ) as process:
             try:
                 deadline = time.monotonic() + 2
                 while not (self.path.parent / "waiting").exists():

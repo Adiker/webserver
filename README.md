@@ -132,14 +132,17 @@ The local logo is copied from the [official Muse repository](https://github.com/
 The bridge opens its Unix socket before polling Docker or DNS. It serves
 `503` until the first success, on failure and once a sample expires. Age
 counts from the start of the check. A stuck DNS lookup can stall the single
-poller until the resolver returns. HTTP stays available. The unit defaults
+poller until the resolver returns. The socket handles up to eight clients
+with a two-second request deadline. Caddy returns the same offline JSON
+when the socket is unavailable or full. The unit defaults
 to `MUSE_POLL_INTERVAL=5` and `MUSE_STATUS_MAX_AGE=15` seconds. Values
 outside 0.1–300 seconds or invalid numbers use those defaults.
 
 The first log read for each container ID, start time and PID checks up to
 2,000 lines since that start. Later attempts check 500. The bridge remembers
-an observed `Ready!` in memory for that instance only and rechecks the
-gateway connection and container identity before reporting success. If the
+an observed `Ready!` line (optionally after a success symbol) in memory for
+that instance only. It checks the gateway connection and verifies the
+container identity again before reporting success. If the
 marker has rotated away or fallen outside the window before it was seen
 (including after a bridge restart), expect `503` until a marker is observed.
 
@@ -148,6 +151,7 @@ the `adiker` account with Docker group access. Back up the installed script,
 unit and any existing Caddy snippet outside the import directory. For a first
 install, ensure the main Caddyfile imports `/etc/caddy/conf.d/*.caddy`.
 On upgrade, skip the Caddy steps if its snippet is already in place.
+Run the local check once the socket exists. An initial `503` is expected.
 
 ```bash
 sudo install -Dm755 ops/muse-status/muse_status.py /usr/local/lib/muse-status/muse_status.py
@@ -348,15 +352,18 @@ Lokalne logo pochodzi z [oficjalnego repozytorium Muse](https://github.com/museo
 Most otwiera socket Unix przed pierwszym zapytaniem do Dockera lub DNS.
 Zwraca `503` do pierwszego sukcesu, po błędzie i po wygaśnięciu wyniku.
 Wiek wyniku liczy się od początku pomiaru. Zawieszone zapytanie DNS może
-wstrzymać jedyny wątek sondy do powrotu resolvera. HTTP pozostaje dostępne.
+wstrzymać jedyny wątek sondy do czasu uzyskania odpowiedzi. Socket obsługuje
+do ośmiu klientów z limitem dwóch sekund na żądanie. Przy braku socketu lub
+wyczerpaniu limitu klientów Caddy zwraca ten sam JSON ze stanem offline.
 Domyślne czasy w jednostce to `MUSE_POLL_INTERVAL=5` i `MUSE_STATUS_MAX_AGE=15`
 sekund. Błędne liczby i wartości spoza zakresu 0,1–300 sekund przywracają
 odpowiednie wartości domyślne.
 
 Dla każdej kombinacji ID kontenera, czasu startu i PID pierwszy odczyt obejmuje
 do 2000 ostatnich linii logu od tego startu. Kolejne próby obejmują 500 linii.
-Most pamięta wykryte `Ready!` tylko w pamięci dla tej instancji. Przed zwróceniem
-sukcesu ponownie sprawdza połączenie z bramą i tożsamość kontenera. Gdy rotacja
+Most zapamiętuje linię zaczynającą się od `Ready!` (opcjonalnie po symbolu
+sukcesu) tylko dla tej instancji, w pamięci procesu. Przed potwierdzeniem
+gotowości sprawdza połączenie z bramą i tożsamość kontenera. Gdy rotacja
 usunęła wpis lub wypadł on poza zakres przed odczytem (także po restarcie
 mostu), odpowiedzią będzie `503` do czasu zaobserwowania markera.
 
@@ -365,6 +372,7 @@ Docker CLI i konto `adiker` z dostępem do grupy `docker`. Zachowaj kopie skrypt
 jednostki i istniejącego fragmentu Caddy poza katalogiem importów. Przy pierwszej
 instalacji upewnij się, że główny Caddyfile importuje `/etc/caddy/conf.d/*.caddy`.
 Przy aktualizacji pomiń kroki Caddy, jeśli fragment jest już zainstalowany.
+Wykonaj lokalny test po utworzeniu socketu. Początkowe `503` jest oczekiwane.
 
 ```bash
 sudo install -Dm755 ops/muse-status/muse_status.py /usr/local/lib/muse-status/muse_status.py
