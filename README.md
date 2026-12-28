@@ -129,22 +129,49 @@ track, container, or failure details.
 
 The local logo is copied from the [official Muse repository](https://github.com/museofficial/muse/blob/master/.github/logo.png).
 
-The local bridge is installed from `ops/muse-status/`. It listens only on a
-Unix socket and requires the `adiker` account to be a member of the Docker
-group:
+The bridge opens its Unix socket before polling Docker or DNS. It serves
+`503` until the first success, on failure and once a sample expires. Age
+counts from the start of the check. A stuck DNS lookup can stall the single
+poller until the resolver returns. The socket handles up to eight clients
+with a two-second request deadline. Caddy returns the same offline JSON
+when the socket is unavailable or full. The unit defaults
+to `MUSE_POLL_INTERVAL=5` and `MUSE_STATUS_MAX_AGE=15` seconds. Values
+outside 0.1–300 seconds or invalid numbers use those defaults.
+
+The first log read for each container ID, start time and PID checks up to
+2,000 lines since that start. Later attempts check 500. The bridge remembers
+an observed `Ready!` line (optionally after a success symbol) in memory for
+that instance only. It checks the gateway connection and verifies the
+container identity again before reporting success. If the
+marker has rotated away or fallen outside the window before it was seen
+(including after a bridge restart), expect `503` until a marker is observed.
+
+**Install or upgrade Muse status.** Use Python 3.11+, the Docker CLI and
+the `adiker` account with Docker group access. Back up the installed script,
+unit and any existing Caddy snippet outside the import directory. For a first
+install, ensure the main Caddyfile imports `/etc/caddy/conf.d/*.caddy`.
+On upgrade, skip the Caddy steps if its snippet is already in place.
+Run the local check once the socket exists. An initial `503` is expected.
 
 ```bash
 sudo install -Dm755 ops/muse-status/muse_status.py /usr/local/lib/muse-status/muse_status.py
 sudo install -Dm644 ops/muse-status/muse-status.service /etc/systemd/system/muse-status.service
-# Back up an existing Caddy snippet before replacing it.
-sudo install -Dm644 ops/muse-status/Caddyfile /etc/caddy/conf.d/muse-status.caddy
 sudo systemctl daemon-reload
-sudo systemctl enable --now muse-status.service
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
+sudo systemctl enable muse-status.service
+sudo systemctl restart muse-status.service
+sudo -u caddy curl -i --max-time 2 --unix-socket /run/muse-status/status.sock http://localhost/health
+sudo install -Dm644 ops/muse-status/Caddyfile /etc/caddy/conf.d/muse-status.caddy
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 ```
 
-Run the probe tests with:
+**Rollback.** Restore the previous script and unit, run `sudo systemctl daemon-reload`
+and `sudo systemctl restart muse-status.service`, then repeat the socket check.
+For a first install, use `sudo systemctl disable --now muse-status.service`,
+remove only the newly installed files and run `sudo systemctl daemon-reload`.
+If Caddy changed, restore its previous configuration and repeat validation
+and reload. Leave the Muse container running.
+
+Run the probe tests with fake dependencies and temporary sockets.
 
 ```bash
 python3 -m unittest discover -s ops/muse-status -p 'test_*.py'
@@ -322,21 +349,51 @@ kanału, utworu, kontenera ani przyczyny awarii.
 
 Lokalne logo pochodzi z [oficjalnego repozytorium Muse](https://github.com/museofficial/muse/blob/master/.github/logo.png).
 
-Lokalny most instaluje się z `ops/muse-status/`. Nasłuchuje wyłącznie na
-sockecie Unix, a konto `adiker` musi należeć do grupy `docker`:
+Most otwiera socket Unix przed pierwszym zapytaniem do Dockera lub DNS.
+Zwraca `503` do pierwszego sukcesu, po błędzie i po wygaśnięciu wyniku.
+Wiek wyniku liczy się od początku pomiaru. Zawieszone zapytanie DNS może
+wstrzymać jedyny wątek sondy do czasu uzyskania odpowiedzi. Socket obsługuje
+do ośmiu klientów z limitem dwóch sekund na żądanie. Przy braku socketu lub
+wyczerpaniu limitu klientów Caddy zwraca ten sam JSON ze stanem offline.
+Domyślne czasy w jednostce to `MUSE_POLL_INTERVAL=5` i `MUSE_STATUS_MAX_AGE=15`
+sekund. Błędne liczby i wartości spoza zakresu 0,1–300 sekund przywracają
+odpowiednie wartości domyślne.
+
+Dla każdej kombinacji ID kontenera, czasu startu i PID pierwszy odczyt obejmuje
+do 2000 ostatnich linii logu od tego startu. Kolejne próby obejmują 500 linii.
+Most zapamiętuje linię zaczynającą się od `Ready!` (opcjonalnie po symbolu
+sukcesu) tylko dla tej instancji, w pamięci procesu. Przed potwierdzeniem
+gotowości sprawdza połączenie z bramą i tożsamość kontenera. Gdy rotacja
+usunęła wpis lub wypadł on poza zakres przed odczytem (także po restarcie
+mostu), odpowiedzią będzie `503` do czasu zaobserwowania markera.
+
+**Instalacja lub aktualizacja statusu Muse.** Potrzebne są Python 3.11+, klient
+Docker CLI i konto `adiker` z dostępem do grupy `docker`. Zachowaj kopie skryptu,
+jednostki i istniejącego fragmentu Caddy poza katalogiem importów. Przy pierwszej
+instalacji upewnij się, że główny Caddyfile importuje `/etc/caddy/conf.d/*.caddy`.
+Przy aktualizacji pomiń kroki Caddy, jeśli fragment jest już zainstalowany.
+Wykonaj lokalny test po utworzeniu socketu. Początkowe `503` jest oczekiwane.
 
 ```bash
 sudo install -Dm755 ops/muse-status/muse_status.py /usr/local/lib/muse-status/muse_status.py
 sudo install -Dm644 ops/muse-status/muse-status.service /etc/systemd/system/muse-status.service
-# Przed zastąpieniem istniejącego snippetu Caddy wykonaj jego kopię zapasową.
-sudo install -Dm644 ops/muse-status/Caddyfile /etc/caddy/conf.d/muse-status.caddy
 sudo systemctl daemon-reload
-sudo systemctl enable --now muse-status.service
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
+sudo systemctl enable muse-status.service
+sudo systemctl restart muse-status.service
+sudo -u caddy curl -i --max-time 2 --unix-socket /run/muse-status/status.sock http://localhost/health
+sudo install -Dm644 ops/muse-status/Caddyfile /etc/caddy/conf.d/muse-status.caddy
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 ```
 
-Testy sondy uruchomisz poleceniem:
+**Wycofanie zmian.** Przywróć poprzedni skrypt i jednostkę, wykonaj
+`sudo systemctl daemon-reload` oraz `sudo systemctl restart muse-status.service`
+i powtórz test socketu. Przy wycofaniu pierwszej instalacji wykonaj
+`sudo systemctl disable --now muse-status.service`, usuń tylko dodane pliki
+i wykonaj `sudo systemctl daemon-reload`. Jeśli zmieniła się konfiguracja Caddy,
+przywróć poprzednią, powtórz walidację i przeładowanie. Pozostaw kontener Muse
+uruchomiony.
+
+Uruchom testy sondy z atrapami zależności i tymczasowymi socketami.
 
 ```bash
 python3 -m unittest discover -s ops/muse-status -p 'test_*.py'
