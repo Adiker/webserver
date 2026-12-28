@@ -7,20 +7,24 @@ import http.server
 import ipaddress
 import json
 import logging
+import math
 import os
 from pathlib import Path
+import re
+import signal
 import socket
 import socketserver
 import stat
 import subprocess
 import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlsplit
 
 
-READY_MARKER = b"Ready!"
+READY_MARKER = re.compile(rb"(?<!\S)Ready!(?=\s|$)")
 ESTABLISHED = "01"
 GATEWAY_PORT = 443
 DEFAULT_SOCKET = "/run/muse-status/status.sock"
@@ -30,6 +34,8 @@ DEFAULT_GATEWAY = "gateway.discord.gg"
 DEFAULT_INTERVAL = 5.0
 DEFAULT_MAX_AGE = 15.0
 COMMAND_TIMEOUT = 3.0
+MAX_CLIENTS = 8
+REQUEST_TIMEOUT = 2.0
 
 
 class ProbeError(RuntimeError):
@@ -48,8 +54,11 @@ def _run_command(argv: list[str], timeout: float = COMMAND_TIMEOUT) -> subproces
 
 def _parse_started_at(value: str) -> float:
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError as exc:
+        started = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if started.tzinfo is None or started.year == 1:
+            raise ValueError
+        return started.timestamp()
+    except (ValueError, OverflowError, OSError) as exc:
         raise ProbeError("invalid container start timestamp") from exc
 
 
@@ -71,6 +80,7 @@ class DockerClient:
     def running_container(self, project: str, service: str) -> str:
         output = self._call(
             "ps",
+            "--no-trunc",
             "--filter",
             f"label=com.docker.compose.project={project}",
             "--filter",
@@ -93,17 +103,17 @@ class DockerClient:
             raise ProbeError("invalid Docker state shape")
         return state
 
-    def logs_since(self, container_id: str, started_at: str) -> bytes:
+    def logs_since(self, container_id: str, started_at: str, tail: int = 500) -> bytes:
         try:
             result = self._runner(
-                ["docker", "logs", "--since", started_at, "--tail", "500", container_id],
+                ["docker", "logs", "--since", started_at, "--tail", str(tail), container_id],
                 self._timeout,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ProbeError("docker logs failed") from exc
         if result.returncode != 0:
             raise ProbeError("docker logs returned an error")
-        return _as_bytes(result.stdout) + _as_bytes(result.stderr)
+        return _as_bytes(result.stdout) + b"\n" + _as_bytes(result.stderr)
 
 
 def resolve_gateway(hostname: str) -> set[str]:
@@ -174,38 +184,44 @@ class MuseProbe:
         self._docker = docker
         self._config = config
         self._resolver = resolver
-        self._ready_key: tuple[str, str] | None = None
+        self._instance: tuple[str, str, int] | None = None
+        self._ready = False
 
-    def _gateway_ips(self) -> set[str]:
-        return set(self._resolver(self._config.gateway))
-
-    def _is_ready(self, container_id: str, started_at: str) -> bool:
-        key = (container_id, started_at)
-        if self._ready_key == key:
-            return True
-        logs = self._docker.logs_since(container_id, started_at)
-        if READY_MARKER not in logs:
-            return False
-        self._ready_key = key
-        return True
-
-    def check(self, now: float | None = None) -> bool:
+    def _running_instance(self) -> tuple[str, str, int] | None:
         container_id = self._docker.running_container(self._config.project, self._config.service)
         state = self._docker.state(container_id)
-        if not state.get("Running"):
-            self._ready_key = None
-            return False
+        if state.get("Running") is not True or any(state.get(k) for k in ("Paused", "Restarting", "Dead")):
+            return None
 
         started_at = state.get("StartedAt")
         pid = state.get("Pid")
-        if not isinstance(started_at, str) or not isinstance(pid, int):
+        if not isinstance(started_at, str) or type(pid) is not int or pid <= 0:
             raise ProbeError("incomplete Docker state")
         _parse_started_at(started_at)
+        return container_id, started_at, pid
 
-        if not self._is_ready(container_id, started_at):
+    def check(self, now: float | None = None) -> bool:
+        instance = self._running_instance()
+        if instance is None:
+            self._instance = None
             return False
-        gateway_ips = self._gateway_ips()
-        return has_gateway_connection(pid, gateway_ips)
+        container_id, started_at, pid = instance
+        if instance != self._instance or not self._ready:
+            # Look further back once per start, then keep regular polls small.
+            tail = 2000 if instance != self._instance else 500
+            logs = self._docker.logs_since(container_id, started_at, tail)
+            self._instance = instance
+            self._ready = READY_MARKER.search(logs) is not None
+        if not self._ready:
+            return False
+        gateway_ips = set(self._resolver(self._config.gateway))
+        if not has_gateway_connection(pid, gateway_ips):
+            return False
+        # A PID can be reused between inspect and the /proc reads.
+        if self._running_instance() != instance:
+            self._instance = None
+            return False
+        return True
 
 
 class StatusStore:
@@ -221,21 +237,27 @@ class StatusStore:
             self._checked_at = time.monotonic() if now is None else now
 
     def online(self, now: float | None = None) -> bool:
-        current = time.monotonic() if now is None else now
         with self._lock:
-            return self._online and current - self._checked_at <= self._max_age
+            current = time.monotonic() if now is None else now
+            return self._online and 0 <= current - self._checked_at <= self._max_age
 
 
 class StatusHandler(http.server.BaseHTTPRequestHandler):
     server_version = "muse-status"
     sys_version = ""
 
-    def _respond(self, status: int, payload: bytes = b"", head: bool = False) -> None:
+    def handle(self) -> None:
+        # A peer can disconnect or reach its deadline during a write.
+        with suppress(ConnectionError):
+            super().handle()
+
+    def _respond(self, status: int, payload: bytes = b"") -> None:
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(payload)))
+        if status != 204:
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
-        if not head and payload:
+        if self.command != "HEAD" and payload:
             self.wfile.write(payload)
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
@@ -246,11 +268,7 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
         payload = (b'{"status":"online"}\n' if online else b'{"status":"offline"}\n')
         self._respond(200 if online else 503, payload)
 
-    def do_HEAD(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        if urlsplit(self.path).path != "/health":
-            self._respond(404, b"", head=True)
-            return
-        self._respond(200 if self.server.status_store.online() else 503, b"", head=True)
+    do_HEAD = do_GET
 
     def do_OPTIONS(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         if urlsplit(self.path).path == "/health":
@@ -262,22 +280,74 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
         return
 
 
-class UnixHTTPServer(socketserver.UnixStreamServer):
-    allow_reuse_address = True
+class UnixHTTPServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
     def __init__(self, socket_path: str, status_store: StatusStore):
         self.status_store = status_store
+        self._clients: dict[socket.socket, float] = {}
+        self._lock = threading.Lock()
+        self._bound = None
+        _prepare_socket(socket_path)
         super().__init__(socket_path, StatusHandler)
+
+    def server_bind(self):
+        super().server_bind()
+        self._bound = os.lstat(self.server_address)
+
+    def verify_request(self, request, client_address):
+        # Reject excess clients before ThreadingMixIn allocates a thread.
+        with self._lock:
+            if len(self._clients) >= MAX_CLIENTS:
+                return False
+            self._clients[request] = time.monotonic() + REQUEST_TIMEOUT
+            return True
+
+    def shutdown_request(self, request):
+        with self._lock:
+            self._clients.pop(request, None)
+        super().shutdown_request(request)
+
+    def service_actions(self, closing=False):
+        # Enforce an absolute deadline even if bytes keep trickling in.
+        now = time.monotonic()
+        with self._lock:
+            for client, deadline in self._clients.items():
+                if closing or now >= deadline:
+                    with suppress(OSError):
+                        client.shutdown(socket.SHUT_RDWR)
+
+    def server_close(self):
+        self.service_actions(closing=True)
+        super().server_close()
+        if self._bound is not None:
+            _unlink_socket(Path(self.server_address), self._bound)
+            self._bound = None
+
+
+def _unlink_socket(path: Path, expected: os.stat_result) -> None:
+    with suppress(FileNotFoundError):
+        if os.path.samestat(path.lstat(), expected):
+            path.unlink()
 
 
 def _prepare_socket(socket_path: str) -> None:
     path = Path(socket_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        if not stat.S_ISSOCK(path.stat().st_mode):
-            raise ProbeError("status socket path is not a socket")
-        path.unlink()
+    try:
+        existing = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(existing.st_mode):
+        raise ProbeError("status socket path is not a socket")
+    with socket.socket(socket.AF_UNIX) as client:
+        client.setblocking(False)
+        try:
+            client.connect(socket_path)
+        except ConnectionRefusedError:
+            _unlink_socket(path, existing)
+        else:
+            raise ProbeError("status socket already in use")
 
 
 def _env_float(name: str, default: float) -> float:
@@ -285,17 +355,19 @@ def _env_float(name: str, default: float) -> float:
         value = float(os.environ.get(name, default))
     except ValueError:
         return default
-    return value if value > 0 else default
+    return value if math.isfinite(value) and 0.1 <= value <= 300 else default
 
 
 def _run_probe_loop(probe: MuseProbe, store: StatusStore, interval: float, stop: threading.Event) -> None:
     while not stop.is_set():
+        started = time.monotonic()
         try:
             online = probe.check()
         except Exception as exc:  # fail closed; do not expose probe details publicly
             logging.warning("Muse probe unavailable: %s", type(exc).__name__)
             online = False
-        store.update(online)
+        # A long DNS lookup must not give an old sample a fresh lifetime.
+        store.update(online, now=started)
         stop.wait(interval)
 
 
@@ -311,32 +383,25 @@ def main() -> None:
     max_age = _env_float("MUSE_STATUS_MAX_AGE", DEFAULT_MAX_AGE)
     store = StatusStore(max_age=max_age)
     probe = MuseProbe(DockerClient(), config)
-    _prepare_socket(socket_path)
-
-    try:
-        try:
-            store.update(probe.check())
-        except Exception as exc:
-            logging.warning("Muse probe unavailable: %s", type(exc).__name__)
-            store.update(False)
-
-        stop = threading.Event()
+    stop = threading.Event()
+    with UnixHTTPServer(socket_path, store) as server:
         thread = threading.Thread(
             target=_run_probe_loop,
             args=(probe, store, interval, stop),
             name="muse-probe",
             daemon=True,
         )
-        thread.start()
-        with UnixHTTPServer(socket_path, store) as server:
-            server.serve_forever(poll_interval=0.5)
-    except KeyboardInterrupt:
-        return
-    finally:
+        previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
         try:
-            Path(socket_path).unlink(missing_ok=True)
-        except OSError:
+            thread.start()
+            server.serve_forever(poll_interval=0.2)
+        except KeyboardInterrupt:
             pass
+        finally:
+            stop.set()
+            signal.signal(signal.SIGTERM, previous)
+            if thread.is_alive():
+                thread.join(timeout=0.5)
 
 
 if __name__ == "__main__":
