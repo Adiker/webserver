@@ -1,6 +1,7 @@
 const { test, after } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(require.resolve('../js/app.js'), 'utf8');
@@ -8,6 +9,13 @@ const historyKey = 'adiker.statusHistory.v1';
 const epoch = Date.UTC(2026, 0, 3);
 const day = 86400000;
 const settle = () => new Promise(setImmediate);
+
+test('index uses the current script even when an older release is cached', () => {
+    const html = fs.readFileSync(require.resolve('../index.html'), 'utf8');
+    const version = createHash('sha256').update(source).digest('hex').slice(0, 12);
+    const scripts = [...html.matchAll(/<script\s+src="(js\/app\.js[^"]*)"/g)];
+    assert.deepEqual(scripts.map(match => match[1]), [`js/app.js?v=${version}`]);
+});
 
 // Run the actual entry point in a fresh page. An aborted fetch deliberately
 // stays pending until the test settles it, including with a late HTTP result.

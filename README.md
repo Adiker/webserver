@@ -79,6 +79,7 @@ server.
 ├── js/
 │   └── app.js         # UI logic, i18n, status polling
 ├── tests/
+│   ├── status-browser.py
 │   └── status-polling.test.js
 └── ops/
     ├── automorph-status/ # Caddy health-check snippet
@@ -100,6 +101,13 @@ timers, fetch responses and storage. This is also part of Pages validation.
 ```bash
 node --test tests/status-polling.test.js
 ```
+
+When changing `js/app.js`, set its `?v=` in `index.html` to the first 12 hex
+digits of the file's SHA-256. Pages checks this key. For an optional browser
+test, stop the local server and run `python3 tests/status-browser.py` from a
+clone containing commit `7dd47bf`. It uses Python Playwright and Chromium on
+port 8080, primes the HTTP cache with that release and verifies the upgrade,
+offline mode and back/forward cache with local responses.
 
 ### Configuration
 
@@ -327,6 +335,7 @@ albo dowolnym serwerze statycznym.
 ├── js/
 │   └── app.js         # Logika UI, i18n, odpytywanie statusów
 ├── tests/
+│   ├── status-browser.py
 │   └── status-polling.test.js
 └── ops/
     ├── automorph-status/ # Fragment Caddy dla statusu
@@ -349,6 +358,14 @@ go też walidacja Pages.
 ```bash
 node --test tests/status-polling.test.js
 ```
+
+Po zmianie `js/app.js` ustaw jego parametr `?v=` w `index.html` na pierwsze
+12 znaków szesnastkowych sumy SHA-256 pliku. Pages sprawdza ten klucz.
+Aby wykonać opcjonalny test przeglądarkowy, zatrzymaj lokalny serwer i uruchom
+`python3 tests/status-browser.py` w repozytorium z commitem `7dd47bf`.
+Test używa Playwright dla Pythona i Chromium oraz lokalnego serwera na porcie
+8080. Zapisuje poprzednią wersję w pamięci podręcznej i sprawdza aktualizację,
+tryb offline i powrót z BFCache na lokalnych odpowiedziach.
 
 ### Konfiguracja
 
