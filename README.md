@@ -78,6 +78,9 @@ server.
 ├── index_old.html     # Legacy page backup
 ├── js/
 │   └── app.js         # UI logic, i18n, status polling
+├── tests/
+│   ├── status-browser.py
+│   └── status-polling.test.js
 └── ops/
     ├── automorph-status/ # Caddy health-check snippet
     └── muse-status/   # Host probe, systemd/Caddy templates, and tests
@@ -91,7 +94,20 @@ No build step is required.
 python3 -m http.server 8080
 ```
 
-Then open `http://localhost:8080`.
+Then open `http://localhost:8080`. The page contacts the configured services.
+For an offline regression check, use Node's built-in test runner with simulated
+timers, fetch responses and storage. This is also part of Pages validation.
+
+```bash
+node --test tests/status-polling.test.js
+```
+
+When changing `js/app.js`, set its `?v=` in `index.html` to the first 12 hex
+digits of the file's SHA-256. Pages checks this key. For an optional browser
+test, stop the local server and run `python3 tests/status-browser.py` from a
+clone containing commit `7dd47bf`. It uses Python Playwright and Chromium on
+port 8080, primes the HTTP cache with that release and verifies the upgrade,
+offline mode and back/forward cache with local responses.
 
 ### Configuration
 
@@ -129,28 +145,75 @@ track, container, or failure details.
 
 The local logo is copied from the [official Muse repository](https://github.com/museofficial/muse/blob/master/.github/logo.png).
 
-The local bridge is installed from `ops/muse-status/`. It listens only on a
-Unix socket and requires the `adiker` account to be a member of the Docker
-group:
+The bridge opens its Unix socket before polling Docker or DNS. It serves
+`503` until the first success, on failure and once a sample expires. Age
+counts from the start of the check. The poller runs each DNS lookup in one
+short-lived Python process with a three-second timeout. It kills and reaps a
+stuck lookup, marks the probe offline and retries after the poll interval.
+Shutdown waits for the current child to finish or time out. The socket handles
+up to eight clients with a two-second request deadline. Caddy returns the same
+offline JSON when the socket is unavailable or full. The unit defaults
+to `MUSE_POLL_INTERVAL=5` and `MUSE_STATUS_MAX_AGE=15` seconds. Values
+outside 0.1–300 seconds or invalid numbers use those defaults.
+
+The first log read for each container ID, start time and PID checks up to
+2,000 lines since that start. Later attempts check 500. The bridge remembers
+an observed `Ready!` line (optionally after a success symbol) in memory for
+that instance only. It checks the gateway connection and verifies the
+container identity again before reporting success. If the
+marker has rotated away or fallen outside the window before it was seen
+(including after a bridge restart), expect `503` until a marker is observed.
+
+**Install or upgrade Muse status.** Use Python 3.11+, the Docker CLI and
+the `adiker` account with Docker group access. Back up the installed script,
+unit and any existing Caddy snippet outside the import directory. For a first
+install, ensure the main Caddyfile imports `/etc/caddy/conf.d/*.caddy`.
+On upgrade, skip the Caddy steps if its snippet is already in place.
+Run the local check once the socket exists. An initial `503` is expected.
 
 ```bash
 sudo install -Dm755 ops/muse-status/muse_status.py /usr/local/lib/muse-status/muse_status.py
 sudo install -Dm644 ops/muse-status/muse-status.service /etc/systemd/system/muse-status.service
-# Back up an existing Caddy snippet before replacing it.
-sudo install -Dm644 ops/muse-status/Caddyfile /etc/caddy/conf.d/muse-status.caddy
 sudo systemctl daemon-reload
-sudo systemctl enable --now muse-status.service
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
+sudo systemctl enable muse-status.service
+sudo systemctl restart muse-status.service
+sudo -u caddy curl -i --max-time 2 --unix-socket /run/muse-status/status.sock http://localhost/health
+sudo install -Dm644 ops/muse-status/Caddyfile /etc/caddy/conf.d/muse-status.caddy
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 ```
 
-Run the probe tests with:
+**Rollback.** Restore the previous script and unit, run `sudo systemctl daemon-reload`
+and `sudo systemctl restart muse-status.service`, then repeat the socket check.
+For a first install, use `sudo systemctl disable --now muse-status.service`,
+remove only the newly installed files and run `sudo systemctl daemon-reload`.
+If Caddy changed, restore its previous configuration and repeat validation
+and reload. Leave the Muse container running.
+
+Run the probe tests with fake dependencies and temporary sockets.
 
 ```bash
 python3 -m unittest discover -s ops/muse-status -p 'test_*.py'
 ```
 
-User preferences are stored in `localStorage`:
+#### Status checks and local history
+
+The page checks each service independently, with at most one pending request
+per service. Hiding the tab, leaving the page or going offline stops polling.
+When the page is visible and connected again, including after a back/forward
+cache restore, checks resume immediately. Cancelled checks leave no history.
+
+- HTTP errors such as 503 show **Unreachable** and count as failures in history.
+  A network error, a 2.5-second timeout or an offline browser shows **Unknown**.
+  Only HTTP results update the last check time.
+- Retries wait 10, 20, 40, then 60 seconds. After startup, resume or a failure,
+  the first success confirms **Online** without recording a latency or history
+  entry. The next check follows 800 ms later, then every 15 seconds. Latency
+  averages up to three recent samples and resets after interruptions.
+- Each service keeps up to 24 measurements from the last 48 hours. Invalid
+  preferences default to English and Dark. If storage is blocked, preferences
+  and history stay in memory while this page is open.
+
+The page uses these `localStorage` keys.
 
 - `adiker.theme`
 - `adiker.lang`
@@ -271,6 +334,9 @@ albo dowolnym serwerze statycznym.
 ├── index_old.html     # Kopia starszej wersji strony
 ├── js/
 │   └── app.js         # Logika UI, i18n, odpytywanie statusów
+├── tests/
+│   ├── status-browser.py
+│   └── status-polling.test.js
 └── ops/
     ├── automorph-status/ # Fragment Caddy dla statusu
     └── muse-status/   # Sonda hosta, szablony systemd/Caddy i testy
@@ -284,7 +350,22 @@ Nie wymaga builda.
 python3 -m http.server 8080
 ```
 
-Następnie otwórz `http://localhost:8080`.
+Następnie otwórz `http://localhost:8080`. Strona łączy się ze skonfigurowanymi
+usługami. Test regresji działa bez sieci, korzysta z mechanizmu testów wbudowanego
+w Node i symuluje zegar, odpowiedzi `fetch` oraz pamięć przeglądarki. Uruchamia
+go też walidacja Pages.
+
+```bash
+node --test tests/status-polling.test.js
+```
+
+Po zmianie `js/app.js` ustaw jego parametr `?v=` w `index.html` na pierwsze
+12 znaków szesnastkowych sumy SHA-256 pliku. Pages sprawdza ten klucz.
+Aby wykonać opcjonalny test przeglądarkowy, zatrzymaj lokalny serwer i uruchom
+`python3 tests/status-browser.py` w repozytorium z commitem `7dd47bf`.
+Test używa Playwright dla Pythona i Chromium oraz lokalnego serwera na porcie
+8080. Zapisuje poprzednią wersję w pamięci podręcznej i sprawdza aktualizację,
+tryb offline i powrót z BFCache na lokalnych odpowiedziach.
 
 ### Konfiguracja
 
@@ -322,27 +403,81 @@ kanału, utworu, kontenera ani przyczyny awarii.
 
 Lokalne logo pochodzi z [oficjalnego repozytorium Muse](https://github.com/museofficial/muse/blob/master/.github/logo.png).
 
-Lokalny most instaluje się z `ops/muse-status/`. Nasłuchuje wyłącznie na
-sockecie Unix, a konto `adiker` musi należeć do grupy `docker`:
+Most otwiera socket Unix przed pierwszym zapytaniem do Dockera lub DNS.
+Zwraca `503` do pierwszego sukcesu, po błędzie i po wygaśnięciu wyniku.
+Wiek wyniku liczy się od początku pomiaru. Sonda wykonuje każde zapytanie DNS
+w osobnym procesie Pythona z limitem trzech sekund. Po przekroczeniu limitu
+kończy proces, odbiera jego status i oznacza usługę jako offline. Następna próba
+następuje po zwykłej przerwie. Przy wyłączaniu sonda czeka na zakończenie
+bieżącego procesu potomnego lub upływ limitu. Socket obsługuje do ośmiu
+klientów z limitem dwóch sekund na żądanie. Przy braku socketu lub
+wyczerpaniu limitu klientów Caddy zwraca ten sam JSON ze stanem offline.
+Domyślne czasy w jednostce to `MUSE_POLL_INTERVAL=5` i `MUSE_STATUS_MAX_AGE=15`
+sekund. Błędne liczby i wartości spoza zakresu 0,1–300 sekund przywracają
+odpowiednie wartości domyślne.
+
+Dla każdej kombinacji ID kontenera, czasu startu i PID pierwszy odczyt obejmuje
+do 2000 ostatnich linii logu od tego startu. Kolejne próby obejmują 500 linii.
+Most zapamiętuje linię zaczynającą się od `Ready!` (opcjonalnie po symbolu
+sukcesu) tylko dla tej instancji, w pamięci procesu. Przed potwierdzeniem
+gotowości sprawdza połączenie z bramą i tożsamość kontenera. Gdy rotacja
+usunęła wpis lub wypadł on poza zakres przed odczytem (także po restarcie
+mostu), odpowiedzią będzie `503` do czasu zaobserwowania markera.
+
+**Instalacja lub aktualizacja statusu Muse.** Potrzebne są Python 3.11+, klient
+Docker CLI i konto `adiker` z dostępem do grupy `docker`. Zachowaj kopie skryptu,
+jednostki i istniejącego fragmentu Caddy poza katalogiem importów. Przy pierwszej
+instalacji upewnij się, że główny Caddyfile importuje `/etc/caddy/conf.d/*.caddy`.
+Przy aktualizacji pomiń kroki Caddy, jeśli fragment jest już zainstalowany.
+Wykonaj lokalny test po utworzeniu socketu. Początkowe `503` jest oczekiwane.
 
 ```bash
 sudo install -Dm755 ops/muse-status/muse_status.py /usr/local/lib/muse-status/muse_status.py
 sudo install -Dm644 ops/muse-status/muse-status.service /etc/systemd/system/muse-status.service
-# Przed zastąpieniem istniejącego snippetu Caddy wykonaj jego kopię zapasową.
-sudo install -Dm644 ops/muse-status/Caddyfile /etc/caddy/conf.d/muse-status.caddy
 sudo systemctl daemon-reload
-sudo systemctl enable --now muse-status.service
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
+sudo systemctl enable muse-status.service
+sudo systemctl restart muse-status.service
+sudo -u caddy curl -i --max-time 2 --unix-socket /run/muse-status/status.sock http://localhost/health
+sudo install -Dm644 ops/muse-status/Caddyfile /etc/caddy/conf.d/muse-status.caddy
+sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
 ```
 
-Testy sondy uruchomisz poleceniem:
+**Wycofanie zmian.** Przywróć poprzedni skrypt i jednostkę, wykonaj
+`sudo systemctl daemon-reload` oraz `sudo systemctl restart muse-status.service`
+i powtórz test socketu. Przy wycofaniu pierwszej instalacji wykonaj
+`sudo systemctl disable --now muse-status.service`, usuń tylko dodane pliki
+i wykonaj `sudo systemctl daemon-reload`. Jeśli zmieniła się konfiguracja Caddy,
+przywróć poprzednią, powtórz walidację i przeładowanie. Pozostaw kontener Muse
+uruchomiony.
+
+Uruchom testy sondy z atrapami zależności i tymczasowymi socketami.
 
 ```bash
 python3 -m unittest discover -s ops/muse-status -p 'test_*.py'
 ```
 
-Preferencje użytkownika zapisywane są w `localStorage`:
+#### Sprawdzanie statusu i lokalna historia
+
+Strona sprawdza każdą usługę osobno. Na usługę przypada najwyżej jedno trwające
+żądanie. Ukrycie karty, opuszczenie strony lub utrata sieci wstrzymuje pomiary.
+Gdy strona znów jest widoczna i ma połączenie, od razu wznawia sprawdzanie.
+Dotyczy to też powrotu z pamięci podręcznej przeglądarki (bfcache). Anulowane
+żądania nie zostawiają wpisów w historii.
+
+- Błędy HTTP, np. 503, dają status **Brak odpowiedzi** i trafiają do historii
+  jako awarie. Błąd sieci, przekroczenie limitu 2,5 s lub tryb offline oznaczają
+  status **Nieznany**. Tylko odpowiedź HTTP zmienia czas ostatniej aktualizacji.
+- Kolejne próby następują po 10, 20, 40, a następnie 60 sekundach. Po starcie,
+  wznowieniu lub błędzie pierwszy sukces potwierdza status **Online** bez
+  zapisywania opóźnienia i wpisu w historii. Następny pomiar następuje po 800 ms,
+  a kolejne co 15 sekund. Opóźnienie to średnia z maksymalnie trzech ostatnich
+  próbek. Po przerwie strona zbiera je od nowa.
+- Historia każdej usługi obejmuje do 24 pomiarów z ostatnich 48 godzin. W razie
+  błędnych ustawień strona używa domyślnie języka angielskiego i ciemnego motywu.
+  Przy zablokowanym zapisie preferencje i historia pozostają w pamięci do zamknięcia
+  lub przeładowania strony.
+
+Strona używa poniższych kluczy `localStorage`.
 
 - `adiker.theme`
 - `adiker.lang`

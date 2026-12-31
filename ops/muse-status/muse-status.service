@@ -1,8 +1,7 @@
 [Unit]
 Description=Muse Discord readiness status probe
-After=docker.service network-online.target
-Wants=network-online.target
-Requires=docker.service
+# Serve offline responses while Docker or the network is unavailable.
+Wants=docker.service
 
 [Service]
 Type=simple
