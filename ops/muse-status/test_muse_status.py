@@ -66,6 +66,20 @@ class MuseStatusTests(unittest.TestCase):
         with patch.object(docker, "state", return_value={"Running": False, "Pid": 0, "StartedAt": STARTED_AT}):
             self.assertFalse(probe.check(now=100))
 
+    def test_resolver_accepts_only_valid_results_from_a_successful_child(self):
+        def resolve(code, output):
+            def run(argv, timeout):
+                self.assertEqual(argv[-2:], ["--resolve-gateway", "gateway.invalid"])
+                self.assertEqual(timeout, muse_status.COMMAND_TIMEOUT)
+                return subprocess.CompletedProcess(argv, code, output)
+
+            return muse_status.resolve_gateway("gateway.invalid", run)
+
+        self.assertEqual(resolve(0, b"192.0.2.1\n2001:0db8::1\n192.0.2.1\n"), {GATEWAY_IP, "2001:db8::1"})
+        for code, output in [(1, b"192.0.2.1"), (0, b""), (0, b"192.0.2.1\ninvalid"), (0, b"\xff")]:
+            with self.subTest(output=output), self.assertRaises(muse_status.ProbeError):
+                resolve(code, output)
+
     def test_gateway_socket_matching_discord_address(self):
         tables = {"tcp": tcp_table(), "tcp6": tcp_table(remote_ip="192.0.2.10")}
         result = muse_status.has_gateway_connection(
@@ -367,6 +381,83 @@ class UnixHealthTests(unittest.TestCase):
                 self.assertNotIn("private", str(logs.output))
                 status, _, body = self.request()
                 self.assertEqual((status, json.loads(body)), (503, {"status": "offline"}))
+
+    def test_entry_point_reaps_stuck_dns_and_recovers_without_restart(self):
+        root = self.path.parent
+        docker = root / "docker"
+        docker.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            "  ps) echo container-id ;;\n"
+            f"  inspect) echo '{json.dumps(FakeDocker().state(''))}' ;;\n"
+            "  logs) echo 'Ready!' ;;\n"
+            "  *) exit 1 ;;\n"
+            "esac\n"
+        )
+        docker.chmod(0o700)
+        # Intercept the blocking libc call in whichever interpreter makes it.
+        # Each stuck call stays stuck even when later lookups are allowed.
+        (root / "sitecustomize.py").write_text(f"""
+import os, signal, socket
+from pathlib import Path
+
+def lookup(host, port, **kwargs):
+    assert (host, port) == ("gateway.invalid", 443)
+    if Path("stall").exists():
+        with open("stalled", "a") as log:
+            print(os.getpid(), file=log)
+        while True:
+            signal.pause()
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("{GATEWAY_IP}", port))]
+
+socket.getaddrinfo = lookup
+read = Path.read_text
+def table(path, *args, **kwargs):
+    if path == Path("/proc/123/net/tcp"):
+        return {tcp_table()!r}
+    if path == Path("/proc/123/net/tcp6"):
+        return ""
+    return read(path, *args, **kwargs)
+Path.read_text = table
+""")
+        env = dict(os.environ, PATH=str(root), PYTHONPATH=str(root), MUSE_GATEWAY_HOST="gateway.invalid",
+                   MUSE_STATUS_SOCKET=str(self.path), MUSE_POLL_INTERVAL="0.15", MUSE_STATUS_MAX_AGE="2")
+        with subprocess.Popen([sys.executable, "-B", muse_status.__file__], env=env, cwd=root,
+                              start_new_session=True, stderr=subprocess.PIPE) as process:
+            def wait_for(condition, seconds=3):
+                deadline = time.monotonic() + seconds
+                while not condition():
+                    self.assertIsNone(process.poll())
+                    self.assertLess(time.monotonic(), deadline, "probe failed to make progress")
+                    time.sleep(0.05)
+
+            def stalled():
+                log = root / "stalled"
+                return [int(pid) for pid in log.read_text().splitlines()] if log.exists() else []
+
+            try:
+                wait_for(lambda: self.path.is_socket() and self.request()[0] == 200)
+                (root / "stall").touch()
+                wait_for(lambda: len(stalled()) == 1)
+                wait_for(lambda: self.request("HEAD")[0] == 503)
+                wait_for(lambda: len(stalled()) == 2, muse_status.COMMAND_TIMEOUT + 2)
+                self.assertEqual(self.request()[0], 503)
+                (root / "stall").unlink()
+                wait_for(lambda: self.request()[0] == 200, muse_status.COMMAND_TIMEOUT + 2)
+                self.assertEqual(self.request("HEAD")[0], 200)
+                for pid in stalled():
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(pid, 0)
+                (root / "stall").touch()
+                wait_for(lambda: len(stalled()) == 3)
+                process.terminate()
+                self.assertEqual(process.wait(timeout=4), 0)
+                self.assertFalse(self.path.exists())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(stalled()[-1], 0)
+            finally:
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
 
     def test_entry_point_serves_while_first_docker_call_blocks_and_exits_on_sigterm(self):
         docker = self.path.parent / "docker"

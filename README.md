@@ -139,10 +139,12 @@ The local logo is copied from the [official Muse repository](https://github.com/
 
 The bridge opens its Unix socket before polling Docker or DNS. It serves
 `503` until the first success, on failure and once a sample expires. Age
-counts from the start of the check. A stuck DNS lookup can stall the single
-poller until the resolver returns. The socket handles up to eight clients
-with a two-second request deadline. Caddy returns the same offline JSON
-when the socket is unavailable or full. The unit defaults
+counts from the start of the check. The poller runs each DNS lookup in one
+short-lived Python process with a three-second timeout. It kills and reaps a
+stuck lookup, marks the probe offline and retries after the poll interval.
+Shutdown waits for the current child to finish or time out. The socket handles
+up to eight clients with a two-second request deadline. Caddy returns the same
+offline JSON when the socket is unavailable or full. The unit defaults
 to `MUSE_POLL_INTERVAL=5` and `MUSE_STATUS_MAX_AGE=15` seconds. Values
 outside 0.1–300 seconds or invalid numbers use those defaults.
 
@@ -386,9 +388,12 @@ Lokalne logo pochodzi z [oficjalnego repozytorium Muse](https://github.com/museo
 
 Most otwiera socket Unix przed pierwszym zapytaniem do Dockera lub DNS.
 Zwraca `503` do pierwszego sukcesu, po błędzie i po wygaśnięciu wyniku.
-Wiek wyniku liczy się od początku pomiaru. Zawieszone zapytanie DNS może
-wstrzymać jedyny wątek sondy do czasu uzyskania odpowiedzi. Socket obsługuje
-do ośmiu klientów z limitem dwóch sekund na żądanie. Przy braku socketu lub
+Wiek wyniku liczy się od początku pomiaru. Sonda wykonuje każde zapytanie DNS
+w osobnym procesie Pythona z limitem trzech sekund. Po przekroczeniu limitu
+kończy proces, odbiera jego status i oznacza usługę jako offline. Następna próba
+następuje po zwykłej przerwie. Przy wyłączaniu sonda czeka na zakończenie
+bieżącego procesu potomnego lub upływ limitu. Socket obsługuje do ośmiu
+klientów z limitem dwóch sekund na żądanie. Przy braku socketu lub
 wyczerpaniu limitu klientów Caddy zwraca ten sam JSON ze stanem offline.
 Domyślne czasy w jednostce to `MUSE_POLL_INTERVAL=5` i `MUSE_STATUS_MAX_AGE=15`
 sekund. Błędne liczby i wartości spoza zakresu 0,1–300 sekund przywracają

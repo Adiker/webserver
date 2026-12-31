@@ -16,6 +16,7 @@ import socket
 import socketserver
 import stat
 import subprocess
+import sys
 import threading
 import time
 from contextlib import suppress
@@ -127,13 +128,22 @@ class DockerClient:
         return _as_bytes(result.stdout) + b"\n" + _as_bytes(result.stderr)
 
 
-def resolve_gateway(hostname: str) -> set[str]:
-    try:
-        records = socket.getaddrinfo(hostname, GATEWAY_PORT, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ProbeError("gateway DNS lookup failed") from exc
+def _lookup_gateway(hostname: str) -> None:
+    records = socket.getaddrinfo(hostname, GATEWAY_PORT, type=socket.SOCK_STREAM)
+    for record in records:
+        print(record[4][0].split("%", 1)[0])
 
-    addresses = {str(ipaddress.ip_address(record[4][0].split("%", 1)[0])) for record in records}
+
+def resolve_gateway(hostname: str, runner=_run_command) -> set[str]:
+    # getaddrinfo has no portable timeout. Keep exactly one lookup in flight
+    # and let subprocess.run kill and reap it before the next poll.
+    try:
+        result = runner([sys.executable, "-B", __file__, "--resolve-gateway", hostname], COMMAND_TIMEOUT)
+        if result.returncode:
+            raise ProbeError("gateway DNS lookup failed")
+        addresses = {str(ipaddress.ip_address(line)) for line in result.stdout.decode("ascii").splitlines()}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise ProbeError("gateway DNS lookup failed") from exc
     if not addresses:
         raise ProbeError("gateway DNS lookup returned no addresses")
     return addresses
@@ -394,14 +404,20 @@ def main() -> None:
     interval = _env_float("MUSE_POLL_INTERVAL", DEFAULT_INTERVAL)
     max_age = _env_float("MUSE_STATUS_MAX_AGE", DEFAULT_MAX_AGE)
     store = StatusStore(max_age=max_age)
-    probe = MuseProbe(DockerClient(), config)
     stop = threading.Event()
+
+    def run(argv, timeout):
+        # On shutdown, finish reaping the current child but start no others.
+        if stop.is_set():
+            raise ProbeError("probe stopping")
+        return _run_command(argv, timeout)
+
+    probe = MuseProbe(DockerClient(run), config, resolver=lambda host: resolve_gateway(host, run))
     with UnixHTTPServer(socket_path, store) as server:
         thread = threading.Thread(
             target=_run_probe_loop,
             args=(probe, store, interval, stop),
             name="muse-probe",
-            daemon=True,
         )
         previous = signal.signal(signal.SIGTERM, signal.default_int_handler)
         try:
@@ -413,8 +429,13 @@ def main() -> None:
             stop.set()
             signal.signal(signal.SIGTERM, previous)
             if thread.is_alive():
-                thread.join(timeout=0.5)
+                thread.join()
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--resolve-gateway":
+        _lookup_gateway(sys.argv[2])
+    elif len(sys.argv) == 1:
+        main()
+    else:
+        sys.exit(2)
